@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Linux-only, Streamable HTTP MCP. No dependencies. Run under a restricted OS account."""
-import os, sys, json, stat, fnmatch, secrets, errno
+import os, sys, json, stat, fnmatch, secrets
 from contextlib import contextmanager
 
 ROOT = None
@@ -10,7 +10,7 @@ DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 def parts(path):
     if path == '.': return []
     p = path.split('/')
-    if any(x in ('', '.', '..', '.git') or '\x00' in x for x in p):
+    if any(x in ('', '.', '..', '.git') or x.startswith('.fs-mcp-') or '\x00' in x for x in p):
         raise ValueError('Invalid or protected relative path')
     return p
 
@@ -105,12 +105,17 @@ def edit_file(path, old_text, new_text):
     return write_file(path, text.replace(old_text,new_text,1))
 
 def list_files(path='.', offset=0, limit=2000):
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 2000:
+        raise ValueError('Invalid pagination')
     with directory(parts(path)) as fd:
         out=[]
         seen = 0
         for name in sorted(os.listdir(fd)):
-            if name=='.git': continue
-            s=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if name=='.git' or name.startswith('.fs-mcp-'): continue
+            try:
+                s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
             if stat.S_ISDIR(s.st_mode): out.append({'name':name,'type':'directory'})
             elif stat.S_ISREG(s.st_mode) and s.st_nlink==1: out.append({'name':name,'type':'file','bytes':s.st_size})
             if out and out[-1]['name'] == name:
@@ -145,7 +150,7 @@ def search_files(query, path='.', pattern='*'):
                 try: content=_read_text(p)
                 except (UnicodeError, ValueError, OSError): continue
                 for n,line in enumerate(lf_lines(content),1):
-                    if query in line: hits.append({'path':p,'line':n,'text':line[:500]})
+                    if query in line: hits.append({'path':p,'line':n,'text':(line[:-1] if line.endswith('\n') else line)[:500]})
                     if len(hits)>=200: return {'matches':hits,'truncated':True}
             if not page['truncated']:
                 break
@@ -238,7 +243,10 @@ class MCPHandler(BaseHTTPRequestHandler):
         if not self.check(): return
         if self.headers.get_content_type() != 'application/json': self.reply(415); return
         try:
-            n = int(self.headers.get('Content-Length','0'))
+            lengths = self.headers.get_all('Content-Length', [])
+            if len(lengths) != 1 or self.headers.get('Transfer-Encoding') is not None:
+                self.reply(400); return
+            n = int(lengths[0])
             if not 0 < n <= 16*1024*1024: self.reply(413); return
             body = self.rfile.read(n)
             if len(body) != n:
