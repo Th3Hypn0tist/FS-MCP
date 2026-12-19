@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Linux-only, Streamable HTTP MCP. No dependencies. Run under a restricted OS account."""
-import os, sys, json, stat, fnmatch
+import os, sys, json, stat, fnmatch, secrets, errno
 from contextlib import contextmanager
 
-ROOT = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+ROOT = None
 LIMIT = 2 * 1024 * 1024
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -43,9 +43,13 @@ def _read_text(path):
     if len(data)>LIMIT: raise ValueError('File too large')
     return data.decode('utf-8')
 
+def lf_lines(text):
+    chunks = text.split('\n')
+    return [chunk + '\n' for chunk in chunks[:-1]] + ([chunks[-1]] if chunks[-1] else [])
+
 def read_file(path, line_start=1, line_end=None):
     text = _read_text(path)
-    lines = text.splitlines(keepends=True)
+    lines = lf_lines(text)
     total = len(lines)
     if line_start < 1 or (line_end is not None and line_end < line_start):
         raise ValueError('Invalid line range: use 1-based inclusive line numbers')
@@ -57,9 +61,41 @@ def read_file(path, line_start=1, line_end=None):
 def write_file(path, content):
     data = content.encode('utf-8')
     if len(data)>LIMIT: raise ValueError('Content too large')
-    with file_fd(path, os.O_WRONLY | os.O_CREAT) as fd:
-        os.ftruncate(fd, 0)
-        with os.fdopen(os.dup(fd), 'wb') as f: f.write(data)
+    p = parts(path)
+    if not p:
+        raise ValueError('File required')
+    with directory(p[:-1]) as d:
+        name = p[-1]
+        def snapshot():
+            try:
+                st = os.stat(name, dir_fd=d, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValueError('Only regular, non-hardlinked files allowed')
+            return st
+        before = snapshot()
+        temp = '.fs-mcp-' + secrets.token_hex(16)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                if before is not None:
+                    os.fchmod(stream.fileno(), stat.S_IMODE(before.st_mode) & 0o777)
+                os.fsync(stream.fileno())
+            after = snapshot()
+            def identity(st):
+                return None if st is None else (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size)
+            if identity(before) != identity(after):
+                raise ValueError('Destination changed during write')
+            os.replace(temp, name, src_dir_fd=d, dst_dir_fd=d)
+            os.fsync(d)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=d)
+            except FileNotFoundError:
+                pass
     print(json.dumps({'operation':'write','path':path,'bytes':len(data)}), file=sys.stderr, flush=True)
     return {'bytes':len(data)}
 
@@ -68,16 +104,22 @@ def edit_file(path, old_text, new_text):
     if not old_text or text.count(old_text)!=1: raise ValueError('old_text must occur exactly once')
     return write_file(path, text.replace(old_text,new_text,1))
 
-def list_files(path='.'):
+def list_files(path='.', offset=0, limit=2000):
     with directory(parts(path)) as fd:
         out=[]
+        seen = 0
         for name in sorted(os.listdir(fd)):
             if name=='.git': continue
             s=os.stat(name,dir_fd=fd,follow_symlinks=False)
             if stat.S_ISDIR(s.st_mode): out.append({'name':name,'type':'directory'})
             elif stat.S_ISREG(s.st_mode) and s.st_nlink==1: out.append({'name':name,'type':'file','bytes':s.st_size})
-            if len(out)>=2000: raise ValueError('Too many entries')
-        return out
+            if out and out[-1]['name'] == name:
+                seen += 1
+                if seen <= offset:
+                    out.pop()
+                elif len(out) > limit:
+                    return {'entries':out[:limit], 'truncated':True, 'next_offset':offset+limit}
+        return {'entries':out, 'truncated':False, 'next_offset':None}
 
 def create_directory(path):
     p=parts(path)
@@ -91,21 +133,27 @@ def search_files(query, path='.', pattern='*'):
     stack=[path]; hits=[]; scanned=0
     while stack:
         base=stack.pop()
-        for item in list_files(base):
-            name=item['name']; p=name if base=='.' else base+'/'+name
-            if item['type']=='directory': stack.append(p); continue
-            if not fnmatch.fnmatch(name,pattern): continue
-            scanned+=1
-            if scanned>5000: return {'matches':hits,'truncated':True}
-            try: content=_read_text(p)
-            except (UnicodeError, ValueError, OSError): continue
-            for n,line in enumerate(content.splitlines(),1):
-                if query in line: hits.append({'path':p,'line':n,'text':line[:500]})
-                if len(hits)>=200: return {'matches':hits,'truncated':True}
+        offset = 0
+        while True:
+            page = list_files(base, offset)
+            for item in page['entries']:
+                name=item['name']; p=name if base=='.' else base+'/'+name
+                if item['type']=='directory': stack.append(p); continue
+                if not fnmatch.fnmatch(name,pattern): continue
+                scanned+=1
+                if scanned>5000: return {'matches':hits,'truncated':True}
+                try: content=_read_text(p)
+                except (UnicodeError, ValueError, OSError): continue
+                for n,line in enumerate(lf_lines(content),1):
+                    if query in line: hits.append({'path':p,'line':n,'text':line[:500]})
+                    if len(hits)>=200: return {'matches':hits,'truncated':True}
+            if not page['truncated']:
+                break
+            offset = page['next_offset']
     return {'matches':hits,'truncated':False}
 
 SPECS={
- 'list_files':(list_files,'List immediate directory entries; path is relative to workspace root, use . for root',[],{'path':'.'}),
+ 'list_files':(list_files,'List immediate directory entries; path is relative to workspace root, use . for root',[],{'path':'.','offset':0,'limit':2000}),
  'read_file':(read_file,'Read UTF-8 file using a relative workspace path. Optional line_start and line_end are 1-based inclusive integers. Omit both to read entire file.',['path'],{'line_start':1,'line_end':None}),
  'write_file':(write_file,'Create or overwrite UTF-8 file',['path','content'],{}),
  'edit_file':(edit_file,'Replace exactly one literal occurrence',['path','old_text','new_text'],{}),
@@ -114,31 +162,58 @@ SPECS={
 
 def schema(name, spec):
     _,desc,required,optional=spec
-    return {'name':name,'description':desc,'inputSchema':{'type':'object','properties':{**{k:{'type':'string'} for k in required},**{k:({'type':'integer','minimum':1,**({'default':v} if v is not None else {})} if k in ('line_start','line_end') else {'type':'string','default':v}) for k,v in optional.items()}},'required':required,'additionalProperties':False}}
+    return {'name':name,'description':desc,'inputSchema':{'type':'object','properties':{**{k:{'type':'string'} for k in required},**{k:({'type':'integer','minimum':0 if k=='offset' else 1,**({'default':v} if v is not None else {})} if k in ('line_start','line_end','offset','limit') else {'type':'string','default':v}) for k,v in optional.items()}},'required':required,'additionalProperties':False}}
 
 def handle(m):
     method=m.get('method'); p=m.get('params',{})
     if method=='initialize':
         version=p.get('protocolVersion')
-        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.2.0'}}
+        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.4.0'}}
     if method=='ping': return {}
     if method=='tools/list': return {'tools':[schema(k,v) for k,v in SPECS.items()]}
     if method=='tools/call':
         try:
             fn,_,required,optional=SPECS[p['name']]; args=p.get('arguments',{})
-            if not isinstance(args,dict) or not set(required)<=args.keys() or not args.keys()<=set(required)|optional.keys() or any((type(v) is not int or v < 1) if k in ('line_start','line_end') else not isinstance(v,str) for k,v in args.items()): raise ValueError(f'Invalid arguments for {p["name"]}; expected schema: {json.dumps(schema(p["name"], SPECS[p["name"]])["inputSchema"])}')
+            if not isinstance(args, dict):
+                raise ValueError('Arguments must be an object')
+            if not set(required) <= args.keys() or not args.keys() <= set(required) | optional.keys():
+                raise ValueError('Invalid argument names')
+            for k, v in args.items():
+                if k in ('line_start', 'line_end', 'offset', 'limit'):
+                    minimum = 0 if k == 'offset' else 1
+                    if type(v) is not int or v < minimum or (k == 'limit' and v > 2000):
+                        raise ValueError('Invalid integer argument: ' + k)
+                elif not isinstance(v, str):
+                    raise ValueError('Expected string argument: ' + k)
             print(json.dumps({'tool':p['name'],'argument_keys':list(args),'path':args.get('path')}),file=sys.stderr,flush=True)
             result=fn(**args)
             return {'content':[{'type':'text','text':result if isinstance(result,str) else json.dumps(result,ensure_ascii=False)}]}
-        except Exception as e: return {'isError':True,'content':[{'type':'text','text':str(e)}]}
+        except Exception as e:
+            if isinstance(e, FileNotFoundError):
+                code, message = 'NOT_FOUND', 'Path not found'
+            elif isinstance(e, PermissionError):
+                code, message = 'PERMISSION_DENIED', 'Access denied'
+            elif isinstance(e, FileExistsError):
+                code, message = 'ALREADY_EXISTS', 'Path already exists'
+            elif isinstance(e, UnicodeError):
+                code, message = 'INVALID_ENCODING', 'Invalid UTF-8'
+            elif isinstance(e, ValueError):
+                code, message = 'INVALID_ARGUMENT', str(e)
+            elif isinstance(e, KeyError):
+                code, message = 'UNKNOWN_TOOL', 'Unknown tool or missing name'
+            else:
+                code, message = 'IO_ERROR', 'Filesystem operation failed'
+            print(json.dumps({'event':'tool_error','code':code,'detail':str(e)}), file=sys.stderr, flush=True)
+            return {'isError':True,'content':[{'type':'text','text':code+': '+message}]}
     raise NotImplementedError(method)
 
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-PORT = int(sys.argv[2]) if len(sys.argv)>2 else 8765
+PORT = 8765
 HOST = f'127.0.0.1:{PORT}'
 
 class MCPHandler(BaseHTTPRequestHandler):
+    timeout = 10
     def reply(self, status, data=None):
         body = json.dumps(data, ensure_ascii=False).encode('utf-8') if data is not None else b''
         self.send_response(status)
@@ -165,7 +240,13 @@ class MCPHandler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get('Content-Length','0'))
             if not 0 < n <= 16*1024*1024: self.reply(413); return
-            m = json.loads(self.rfile.read(n))
+            body = self.rfile.read(n)
+            if len(body) != n:
+                self.reply(400); return
+            m = json.loads(body)
+        except TimeoutError:
+            self.close_connection = True
+            self.reply(408); return
         except (ValueError, UnicodeError):
             self.reply(400, {'jsonrpc':'2.0','id':None,'error':{'code':-32700,'message':'Parse error'}}); return
         if not isinstance(m,dict) or m.get('jsonrpc')!='2.0' or not isinstance(m.get('method'),str):
@@ -178,5 +259,8 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.reply(200,response)
 
 if __name__ == '__main__':
+    ROOT = os.open(sys.argv[1], DIR)
+    PORT = int(sys.argv[2]) if len(sys.argv)>2 else 8765
+    HOST = f'127.0.0.1:{PORT}'
     print(f'MCP listening on http://{HOST}/mcp',file=sys.stderr,flush=True)
     HTTPServer(('127.0.0.1',PORT),MCPHandler).serve_forever()
