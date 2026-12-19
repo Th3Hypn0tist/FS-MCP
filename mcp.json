@@ -1,0 +1,17 @@
+{
+  "manifest_version": "1.0.0",
+  "id": "FS",
+  "name": "FS-MCP",
+  "version": "1.4.0",
+  "entrypoint": "fs_mcp.py",
+  "runtime": "python3",
+  "dependencies": [],
+  "default_port": 9999,
+  "arguments": [
+    {
+      "name": "workspace",
+      "type": "path",
+      "required": true
+    }
+  ]
+}
