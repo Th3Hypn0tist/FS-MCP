@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Linux-only, Streamable HTTP MCP. No dependencies. Run under a restricted OS account."""
-import os, sys, json, stat, fnmatch, secrets
+import os, sys, json, stat, fnmatch, secrets, hashlib
 from contextlib import contextmanager
 
 ROOT = None
@@ -58,7 +58,10 @@ def read_file(path, line_start=1, line_end=None):
     end = min(total, line_end if line_end is not None else total)
     return f'Path: {path}\nTotal lines: {total}\nReturned lines: {line_start if total else 0}-{end}\n\n' + ''.join(lines[line_start-1:end])
 
-def write_file(path, content):
+class Conflict(ValueError): pass
+class UncertainWrite(OSError): pass
+
+def write_file(path, content, expected_sha256=None, create_only=False):
     data = content.encode('utf-8')
     if len(data)>LIMIT: raise ValueError('Content too large')
     p = parts(path)
@@ -75,6 +78,11 @@ def write_file(path, content):
                 raise ValueError('Only regular, non-hardlinked files allowed')
             return st
         before = snapshot()
+        if create_only and before is not None:
+            raise FileExistsError(name)
+        if expected_sha256 is not None:
+            if before is None or hashlib.sha256(_read_text(path).encode('utf-8')).hexdigest() != expected_sha256:
+                raise Conflict('Original hash mismatch')
         temp = '.fs-mcp-' + secrets.token_hex(16)
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
         try:
@@ -88,21 +96,39 @@ def write_file(path, content):
             def identity(st):
                 return None if st is None else (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size)
             if identity(before) != identity(after):
-                raise ValueError('Destination changed during write')
-            os.replace(temp, name, src_dir_fd=d, dst_dir_fd=d)
-            os.fsync(d)
+                raise Conflict('Destination changed during write')
+            if create_only:
+                os.link(temp, name, src_dir_fd=d, dst_dir_fd=d, follow_symlinks=False)
+                try:
+                    os.unlink(temp, dir_fd=d)
+                except OSError as exc:
+                    raise UncertainWrite('Published but cleanup failed') from exc
+            else:
+                os.replace(temp, name, src_dir_fd=d, dst_dir_fd=d)
+            try:
+                os.fsync(d)
+            except OSError as exc:
+                raise UncertainWrite('Published but durability not confirmed') from exc
         finally:
             try:
                 os.unlink(temp, dir_fd=d)
             except FileNotFoundError:
                 pass
     print(json.dumps({'operation':'write','path':path,'bytes':len(data)}), file=sys.stderr, flush=True)
-    return {'bytes':len(data)}
+    return {'bytes':len(data), 'sha256':hashlib.sha256(data).hexdigest()}
 
 def edit_file(path, old_text, new_text):
     text = _read_text(path)
     if not old_text or text.count(old_text)!=1: raise ValueError('old_text must occur exactly once')
-    return write_file(path, text.replace(old_text,new_text,1))
+    return write_file(path, text.replace(old_text,new_text,1), expected_sha256=hashlib.sha256(text.encode('utf-8')).hexdigest())
+
+def create_file(path, content):
+    return write_file(path, content, create_only=True)
+
+def replace_file(path, content, expected_sha256):
+    if len(expected_sha256) != 64 or any(c not in '0123456789abcdef' for c in expected_sha256):
+        raise ValueError('Expected lowercase SHA-256')
+    return write_file(path, content, expected_sha256=expected_sha256)
 
 def list_files(path='.', offset=0, limit=2000):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 2000:
@@ -162,6 +188,8 @@ SPECS={
  'read_file':(read_file,'Read UTF-8 file using a relative workspace path. Optional line_start and line_end are 1-based inclusive integers. Omit both to read entire file.',['path'],{'line_start':1,'line_end':None}),
  'write_file':(write_file,'Create or overwrite UTF-8 file',['path','content'],{}),
  'edit_file':(edit_file,'Replace exactly one literal occurrence',['path','old_text','new_text'],{}),
+ 'create_file':(create_file,'Atomically publish a new file without overwriting',['path','content'],{}),
+ 'replace_file':(replace_file,'Replace file conditional on original SHA-256; serialized server requests',['path','content','expected_sha256'],{}),
  'search_files':(search_files,'Search literal text recursively',['query'],{'path':'.','pattern':'*'}),
  'create_directory':(create_directory,'Create one directory',['path'],{})}
 
@@ -173,7 +201,7 @@ def handle(m):
     method=m.get('method'); p=m.get('params',{})
     if method=='initialize':
         version=p.get('protocolVersion')
-        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.4.0'}}
+        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.5.0'}}
     if method=='ping': return {}
     if method=='tools/list': return {'tools':[schema(k,v) for k,v in SPECS.items()]}
     if method=='tools/call':
@@ -194,7 +222,11 @@ def handle(m):
             result=fn(**args)
             return {'content':[{'type':'text','text':result if isinstance(result,str) else json.dumps(result,ensure_ascii=False)}]}
         except Exception as e:
-            if isinstance(e, FileNotFoundError):
+            if isinstance(e, UncertainWrite):
+                code, message = 'UNCERTAIN_WRITE', str(e)
+            elif isinstance(e, Conflict):
+                code, message = 'CONFLICT', str(e)
+            elif isinstance(e, FileNotFoundError):
                 code, message = 'NOT_FOUND', 'Path not found'
             elif isinstance(e, PermissionError):
                 code, message = 'PERMISSION_DENIED', 'Access denied'
