@@ -51,4 +51,4 @@ There are no third-party dependencies.
 
 ## Licensing
 
-No license has been assigned in this repository. Publication makes the code viewable but does not grant an open-source reuse license.
+FS-MCP is released under the MIT License. See [LICENSE](LICENSE).
