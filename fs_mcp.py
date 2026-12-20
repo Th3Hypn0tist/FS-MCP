@@ -7,6 +7,66 @@ ROOT = None
 LIMIT = 2 * 1024 * 1024
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
+
+CONFIG = None
+EXCLUDES = []
+INCLUDES = ["**"]
+def glob_match(path, pattern):
+    from functools import lru_cache
+    a, b = path.split('/'), pattern.split('/')
+    @lru_cache(None)
+    def match(i,j):
+        if j == len(b): return i == len(a)
+        if b[j] == '**': return match(i,j+1) or (i<len(a) and match(i+1,j))
+        return i<len(a) and fnmatch.fnmatchcase(a[i],b[j]) and match(i+1,j+1)
+    return match(0,0)
+
+def visible(path, directory=False):
+    if path == '.': return True
+    p = path.split('/')
+    if any(glob_match('/'.join(p[:i]), rule) for i in range(1,len(p)+1) for rule in EXCLUDES):
+        return False
+    return directory or any(glob_match(path, rule) for rule in INCLUDES)
+
+def load_config(path):
+    global CONFIG, EXCLUDES, INCLUDES, LIMIT, PORT, HOST, SPECS
+    with open(path, encoding='utf-8') as stream:
+        c = json.load(stream)
+    if not isinstance(c,dict) or set(c) - {'instance','server','tools','paths','limits','logging'}:
+        raise ValueError('Invalid configuration keys')
+    def section(name, keys):
+        v=c.get(name,{})
+        if not isinstance(v,dict) or set(v)-set(keys): raise ValueError('Invalid '+name)
+        return v
+    server=section('server',['port'])
+    tools=section('tools',SPECS)
+    paths=section('paths',['include','exclude'])
+    limits=section('limits',DEFAULT_LIMITS)
+    logging=section('logging',['requests','operations','errors'])
+    if any(type(v) is not bool for v in [*tools.values(),*logging.values()]): raise ValueError('Expected boolean')
+    port=server.get('port',8765)
+    if type(port) is not int or not 1<=port<=65535: raise ValueError('Invalid port')
+    for k,v in limits.items():
+        if type(v) is not int or v<1: raise ValueError('Invalid limit '+k)
+    for k in ('include','exclude'):
+        v=paths.get(k,['**'] if k=='include' else [])
+        if not isinstance(v,list) or any(not isinstance(x,str) or not x or any(y in ('','.','..') for y in x.split('/')) for x in v):
+            raise ValueError('Invalid path patterns')
+    INCLUDES=paths.get('include',['**'])
+    EXCLUDES=paths.get('exclude',[])
+    CONFIG=c
+    LIMIT=limits.get('file_bytes',DEFAULT_LIMITS['file_bytes'])
+    PORT=port
+    HOST=f'127.0.0.1:{PORT}'
+    SPECS={k:v for k,v in SPECS.items() if tools.get(k,False)}
+
+DEFAULT_LIMITS={'file_bytes':2097152,'directory_entries':2000,'search_files':5000,'search_results':200,'request_bytes':16777216,'timeout_seconds':10}
+def cap(key):
+    return (CONFIG or {}).get('limits',{}).get(key,DEFAULT_LIMITS[key])
+def log_event(kind, data):
+    if (CONFIG or {}).get('logging',{}).get(kind,True):
+        print(json.dumps(data),file=sys.stderr,flush=True)
+
 def parts(path):
     if path == '.': return []
     p = path.split('/')
@@ -16,6 +76,7 @@ def parts(path):
 
 @contextmanager
 def directory(p):
+    if not visible('/'.join(p) or '.', True): raise PermissionError('Excluded directory')
     fd = os.dup(ROOT)
     try:
         for name in p:
@@ -26,6 +87,7 @@ def directory(p):
 
 @contextmanager
 def file_fd(path, flags):
+    if not visible(path): raise PermissionError('Excluded file')
     p = parts(path)
     if not p: raise ValueError('File required')
     with directory(p[:-1]) as d:
@@ -62,6 +124,7 @@ class Conflict(ValueError): pass
 class UncertainWrite(OSError): pass
 
 def write_file(path, content, expected_sha256=None, create_only=False):
+    if not visible(path): raise PermissionError('Excluded file')
     data = content.encode('utf-8')
     if len(data)>LIMIT: raise ValueError('Content too large')
     p = parts(path)
@@ -114,7 +177,7 @@ def write_file(path, content, expected_sha256=None, create_only=False):
                 os.unlink(temp, dir_fd=d)
             except FileNotFoundError:
                 pass
-    print(json.dumps({'operation':'write','path':path,'bytes':len(data)}), file=sys.stderr, flush=True)
+    log_event('operations', {'operation':'write','path':path,'bytes':len(data)})
     return {'bytes':len(data), 'sha256':hashlib.sha256(data).hexdigest()}
 
 def edit_file(path, old_text, new_text):
@@ -130,8 +193,9 @@ def replace_file(path, content, expected_sha256):
         raise ValueError('Expected lowercase SHA-256')
     return write_file(path, content, expected_sha256=expected_sha256)
 
-def list_files(path='.', offset=0, limit=2000):
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 2000:
+def list_files(path='.', offset=0, limit=None):
+    if limit is None: limit=cap('directory_entries')
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= cap('directory_entries'):
         raise ValueError('Invalid pagination')
     with directory(parts(path)) as fd:
         out=[]
@@ -142,6 +206,8 @@ def list_files(path='.', offset=0, limit=2000):
                 s = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
+            child=name if path=='.' else path+'/'+name
+            if not visible(child, stat.S_ISDIR(s.st_mode)): continue
             if stat.S_ISDIR(s.st_mode): out.append({'name':name,'type':'directory'})
             elif stat.S_ISREG(s.st_mode) and s.st_nlink==1: out.append({'name':name,'type':'file','bytes':s.st_size})
             if out and out[-1]['name'] == name:
@@ -153,10 +219,11 @@ def list_files(path='.', offset=0, limit=2000):
         return {'entries':out, 'truncated':False, 'next_offset':None}
 
 def create_directory(path):
+    if not visible(path, True): raise PermissionError('Excluded directory')
     p=parts(path)
     if not p: raise ValueError('Directory required')
     with directory(p[:-1]) as fd: os.mkdir(p[-1],0o700,dir_fd=fd)
-    print(json.dumps({'operation':'mkdir','path':path}),file=sys.stderr,flush=True)
+    log_event('operations', {'operation':'mkdir','path':path})
     return 'Created'
 
 def search_files(query, path='.', pattern='*'):
@@ -172,19 +239,19 @@ def search_files(query, path='.', pattern='*'):
                 if item['type']=='directory': stack.append(p); continue
                 if not fnmatch.fnmatch(name,pattern): continue
                 scanned+=1
-                if scanned>5000: return {'matches':hits,'truncated':True}
+                if scanned>cap('search_files'): return {'matches':hits,'truncated':True}
                 try: content=_read_text(p)
                 except (UnicodeError, ValueError, OSError): continue
                 for n,line in enumerate(lf_lines(content),1):
                     if query in line: hits.append({'path':p,'line':n,'text':(line[:-1] if line.endswith('\n') else line)[:500]})
-                    if len(hits)>=200: return {'matches':hits,'truncated':True}
+                    if len(hits)>=cap('search_results'): return {'matches':hits,'truncated':True}
             if not page['truncated']:
                 break
             offset = page['next_offset']
     return {'matches':hits,'truncated':False}
 
 SPECS={
- 'list_files':(list_files,'List immediate directory entries; path is relative to workspace root, use . for root',[],{'path':'.','offset':0,'limit':2000}),
+ 'list_files':(list_files,'List immediate directory entries; path is relative to workspace root, use . for root',[],{'path':'.','offset':0,'limit':None}),
  'read_file':(read_file,'Read UTF-8 file using a relative workspace path. Optional line_start and line_end are 1-based inclusive integers. Omit both to read entire file.',['path'],{'line_start':1,'line_end':None}),
  'write_file':(write_file,'Create or overwrite UTF-8 file',['path','content'],{}),
  'edit_file':(edit_file,'Replace exactly one literal occurrence',['path','old_text','new_text'],{}),
@@ -201,7 +268,7 @@ def handle(m):
     method=m.get('method'); p=m.get('params',{})
     if method=='initialize':
         version=p.get('protocolVersion')
-        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.5.0'}}
+        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.6.0'}}
     if method=='ping': return {}
     if method=='tools/list': return {'tools':[schema(k,v) for k,v in SPECS.items()]}
     if method=='tools/call':
@@ -214,11 +281,11 @@ def handle(m):
             for k, v in args.items():
                 if k in ('line_start', 'line_end', 'offset', 'limit'):
                     minimum = 0 if k == 'offset' else 1
-                    if type(v) is not int or v < minimum or (k == 'limit' and v > 2000):
+                    if type(v) is not int or v < minimum or (k == 'limit' and v > cap('directory_entries')):
                         raise ValueError('Invalid integer argument: ' + k)
                 elif not isinstance(v, str):
                     raise ValueError('Expected string argument: ' + k)
-            print(json.dumps({'tool':p['name'],'argument_keys':list(args),'path':args.get('path')}),file=sys.stderr,flush=True)
+            log_event('requests', {'tool':p['name'],'argument_keys':list(args),'path':args.get('path')})
             result=fn(**args)
             return {'content':[{'type':'text','text':result if isinstance(result,str) else json.dumps(result,ensure_ascii=False)}]}
         except Exception as e:
@@ -240,7 +307,7 @@ def handle(m):
                 code, message = 'UNKNOWN_TOOL', 'Unknown tool or missing name'
             else:
                 code, message = 'IO_ERROR', 'Filesystem operation failed'
-            print(json.dumps({'event':'tool_error','code':code,'detail':str(e)}), file=sys.stderr, flush=True)
+            log_event('errors', {'event':'tool_error','code':code,'detail':str(e)})
             return {'isError':True,'content':[{'type':'text','text':code+': '+message}]}
     raise NotImplementedError(method)
 
@@ -250,7 +317,10 @@ PORT = 8765
 HOST = f'127.0.0.1:{PORT}'
 
 class MCPHandler(BaseHTTPRequestHandler):
-    timeout = 10
+    @property
+    def timeout(self): return cap('timeout_seconds')
+    def log_message(self, format, *args):
+        if (CONFIG or {}).get('logging',{}).get('requests',True): super().log_message(format,*args)
     def reply(self, status, data=None):
         body = json.dumps(data, ensure_ascii=False).encode('utf-8') if data is not None else b''
         self.send_response(status)
@@ -279,7 +349,7 @@ class MCPHandler(BaseHTTPRequestHandler):
             if len(lengths) != 1 or self.headers.get('Transfer-Encoding') is not None:
                 self.reply(400); return
             n = int(lengths[0])
-            if not 0 < n <= 16*1024*1024: self.reply(413); return
+            if not 0 < n <= cap('request_bytes'): self.reply(413); return
             body = self.rfile.read(n)
             if len(body) != n:
                 self.reply(400); return
@@ -299,8 +369,11 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.reply(200,response)
 
 if __name__ == '__main__':
+    if len(sys.argv)!=3: raise SystemExit('Usage: fs_mcp.py ROOT CONFIG.json')
+    root=os.path.realpath(sys.argv[1])
+    config_path=os.path.realpath(sys.argv[2])
+    if os.path.commonpath([root,config_path])==root: raise SystemExit('Configuration must be outside workspace')
+    load_config(config_path)
     ROOT = os.open(sys.argv[1], DIR)
-    PORT = int(sys.argv[2]) if len(sys.argv)>2 else 8765
-    HOST = f'127.0.0.1:{PORT}'
     print(f'MCP listening on http://{HOST}/mcp',file=sys.stderr,flush=True)
     HTTPServer(('127.0.0.1',PORT),MCPHandler).serve_forever()
