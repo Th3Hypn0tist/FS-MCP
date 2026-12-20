@@ -369,11 +369,14 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.reply(200,response)
 
 if __name__ == '__main__':
-    if len(sys.argv)!=3: raise SystemExit('Usage: fs_mcp.py ROOT CONFIG.json')
+    if len(sys.argv)!=4: raise SystemExit('Usage: fs_mcp.py ROOT CONFIG.json PORT')
     root=os.path.realpath(sys.argv[1])
     config_path=os.path.realpath(sys.argv[2])
     if os.path.commonpath([root,config_path])==root: raise SystemExit('Configuration must be outside workspace')
     load_config(config_path)
+    PORT = int(sys.argv[3])
+    if not 1024 <= PORT <= 65535: raise SystemExit('Invalid port')
+    HOST = f'127.0.0.1:{PORT}'
     ROOT = os.open(sys.argv[1], DIR)
     print(f'MCP listening on http://{HOST}/mcp',file=sys.stderr,flush=True)
     HTTPServer(('127.0.0.1',PORT),MCPHandler).serve_forever()
