@@ -28,37 +28,20 @@ def visible(path, directory=False):
         return False
     return directory or any(glob_match(path, rule) for rule in INCLUDES)
 
-def load_config(path):
-    global CONFIG, EXCLUDES, INCLUDES, LIMIT, PORT, HOST, SPECS
-    with open(path, encoding='utf-8') as stream:
-        c = json.load(stream)
-    if not isinstance(c,dict) or set(c) - {'instance','server','tools','paths','limits','logging'}:
-        raise ValueError('Invalid configuration keys')
-    def section(name, keys):
-        v=c.get(name,{})
-        if not isinstance(v,dict) or set(v)-set(keys): raise ValueError('Invalid '+name)
-        return v
-    server=section('server',['port'])
-    tools=section('tools',SPECS)
-    paths=section('paths',['include','exclude'])
-    limits=section('limits',DEFAULT_LIMITS)
-    logging=section('logging',['requests','operations','errors'])
-    if any(type(v) is not bool for v in [*tools.values(),*logging.values()]): raise ValueError('Expected boolean')
-    port=server.get('port',8765)
-    if type(port) is not int or not 1<=port<=65535: raise ValueError('Invalid port')
-    for k,v in limits.items():
-        if type(v) is not int or v<1: raise ValueError('Invalid limit '+k)
-    for k in ('include','exclude'):
-        v=paths.get(k,['**'] if k=='include' else [])
-        if not isinstance(v,list) or any(not isinstance(x,str) or not x or any(y in ('','.','..') for y in x.split('/')) for x in v):
-            raise ValueError('Invalid path patterns')
-    INCLUDES=paths.get('include',['**'])
-    EXCLUDES=paths.get('exclude',[])
-    CONFIG=c
-    LIMIT=limits.get('file_bytes',DEFAULT_LIMITS['file_bytes'])
-    PORT=port
-    HOST=f'127.0.0.1:{PORT}'
-    SPECS={k:v for k,v in SPECS.items() if tools.get(k,False)}
+def load_profile(mode):
+    global CONFIG, EXCLUDES, INCLUDES, SPECS
+    profiles = {
+        'R': {'list_files', 'read_file', 'search_files'},
+        'W': {'create_file', 'create_directory'},
+        'RW': set(SPECS),
+    }
+    if mode not in profiles:
+        raise ValueError('Access mode must be R, W or RW')
+    CONFIG = {}
+    INCLUDES = ['**']
+    EXCLUDES = ['**/.git/**', '**/node_modules/**', '**/__pycache__/**',
+                '**/.venv/**', '**/.env', '**/.env.*']
+    SPECS = {k:v for k,v in SPECS.items() if k in profiles[mode]}
 
 DEFAULT_LIMITS={'file_bytes':2097152,'directory_entries':2000,'search_files':5000,'search_results':200,'request_bytes':16777216,'timeout_seconds':10}
 def cap(key):
@@ -268,7 +251,7 @@ def handle(m):
     method=m.get('method'); p=m.get('params',{})
     if method=='initialize':
         version=p.get('protocolVersion')
-        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.6.0'}}
+        return {'protocolVersion':version if version in ('2024-11-05','2025-03-26','2025-06-18','2025-11-25') else '2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'restricted-filesystem','version':'1.7.0'}}
     if method=='ping': return {}
     if method=='tools/list': return {'tools':[schema(k,v) for k,v in SPECS.items()]}
     if method=='tools/call':
@@ -369,11 +352,11 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.reply(200,response)
 
 if __name__ == '__main__':
-    if len(sys.argv)!=4: raise SystemExit('Usage: fs_mcp.py ROOT CONFIG.json PORT')
-    root=os.path.realpath(sys.argv[1])
-    config_path=os.path.realpath(sys.argv[2])
-    if os.path.commonpath([root,config_path])==root: raise SystemExit('Configuration must be outside workspace')
-    load_config(config_path)
+    if len(sys.argv)!=4: raise SystemExit('Usage: fs_mcp.py ROOT R|W|RW PORT')
+    try:
+        load_profile(sys.argv[2])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     PORT = int(sys.argv[3])
     if not 1024 <= PORT <= 65535: raise SystemExit('Invalid port')
     HOST = f'127.0.0.1:{PORT}'

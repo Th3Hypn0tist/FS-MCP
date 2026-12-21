@@ -1,33 +1,35 @@
-# FS-MCP 1.6.0
+# FS-MCP 1.7.0
 
 Standalone, restricted local filesystem MCP server for Linux. Python 3 standard library only. No dependency on a particular MCP client or control panel.
 
 ## Start
 
-Create an existing workspace and copy [config.example.json](config.example.json) to a configuration file outside both the workspace and source checkout.
+Use an existing workspace directory.
 
 ```bash
-python3 fs_mcp.py /absolute/workspace /absolute/config/fs-ro.json 9999
+python3 fs_mcp.py /absolute/workspace R 9999
+python3 fs_mcp.py /absolute/workspace W 9998
+python3 fs_mcp.py /absolute/workspace RW 9997
 ```
 
-Endpoint: `http://127.0.0.1:9999/mcp`. The final positional port (1024–65535) overrides any configuration port. Each process has its own workspace, configuration and port.
+Each instance binds to loopback at its selected port, endpoint /mcp. No JSON configuration is required.
 
-## Configuration
+## Access profiles
 
-The supplied example is read-only. Tools not explicitly enabled are disabled when loading a configuration. Enable individual write tools only where needed.
+| Tool | R | W | RW |
+|---|:---:|:---:|:---:|
+| list_files | ✓ | — | ✓ |
+| read_file | ✓ | — | ✓ |
+| search_files | ✓ | — | ✓ |
+| create_file | — | ✓ | ✓ |
+| create_directory | — | ✓ | ✓ |
+| write_file | — | — | ✓ |
+| edit_file | — | — | ✓ |
+| replace_file | — | — | ✓ |
 
-| Section | Purpose |
-|---|---|
-| instance | Instance label |
-| tools | Boolean allowlist of tools |
-| paths.include | Relative file glob allowlist; default ** |
-| paths.exclude | Relative glob exclusions, including directory ancestors |
-| limits | Positive integer resource limits |
-| logging | Boolean requests, operations and errors switches |
+W is create-only: existing files cannot be read, edited or overwritten. Creation can still reveal whether a path exists.
 
-Glob patterns support recursive ** segments. Directory traversal and listing are not restricted by include patterns in the same way as file access; use exclusions to hide directories.
-
-Default limits: file_bytes 2097152, directory_entries 2000, search_files 5000, search_results 200, request_bytes 16777216, timeout_seconds 10 (socket timeout, not an overall operation deadline).
+Built-in exclusions: .git, node_modules, __pycache__, .venv, .env and .env.*. Default limits: file_bytes 2097152, directory_entries 2000, search_files 5000, search_results 200, request_bytes 16777216, timeout_seconds 10 (socket timeout).
 
 ## Tools
 
@@ -46,7 +48,7 @@ Writes use temporary files and atomic publication. Conditional replacement detec
 
 ## Control panel
 
-Compatible with [MCP-ControlPanel](https://github.com/Th3Hypn0tist/MCP-ControlPanel) through mcp.json (source ID FS). Install once and create independent instances with workspace, config and port parameters. For read-only backups, combine the read-only configuration with an OS read-only mount.
+Compatible with [MCP-ControlPanel](https://github.com/Th3Hypn0tist/MCP-ControlPanel) through mcp.json (source ID FS). Install once and create independent instances with workspace, access and port parameters. For read-only backups, combine the R profile with an OS read-only mount.
 
 ## Security and protocol
 

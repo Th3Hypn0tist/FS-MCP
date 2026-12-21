@@ -2,7 +2,7 @@
   "manifest_version": "1.0.0",
   "id": "FS",
   "name": "FS-MCP",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "entrypoint": "fs_mcp.py",
   "runtime": "python3",
   "dependencies": [],
@@ -14,8 +14,13 @@
       "required": true
     },
     {
-      "name": "config",
-      "type": "path",
+      "name": "access",
+      "type": "choice",
+      "choices": [
+        "R",
+        "W",
+        "RW"
+      ],
       "required": true
     }
   ]
