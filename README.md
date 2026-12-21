@@ -1,54 +1,67 @@
-# FS-MCP 1.2.0
+# FS-MCP 1.6.0
 
-A minimal, dependency-free **local filesystem MCP server** for Linux. Provides six narrowly scoped tools over HTTP JSON-RPC for use by a separate client (such as [Code-Runner](https://github.com/Th3Hypn0tist/Code-Runner)).
-
-FS-MCP is a **standalone project**. It does not import, depend on, or execute Code-Runner.
-
-## Requirements
-
-- Linux
-- Python 3 standard library
-- A dedicated, restricted workspace directory
+Standalone, restricted local filesystem MCP server for Linux. Python 3 standard library only. No dependency on a particular MCP client or control panel.
 
 ## Start
 
+Create an existing workspace and copy [config.example.json](config.example.json) to a configuration file outside both the workspace and source checkout.
+
 ```bash
-python3 fs_mcp.py /absolute/path/to/workspace 9999
+python3 fs_mcp.py /absolute/workspace /absolute/config/fs-ro.json 9999
 ```
 
-The service binds to **127.0.0.1 only** and serves `http://127.0.0.1:9999/mcp`. The workspace must exist before startup.
+Endpoint: `http://127.0.0.1:9999/mcp`. The final positional port (1024–65535) overrides any configuration port. Each process has its own workspace, configuration and port.
 
-Run it under an OS account with access only to the intended workspace. The server's filesystem restrictions are **additional safeguards**, not a substitute for OS permissions.
+## Configuration
+
+The supplied example is read-only. Tools not explicitly enabled are disabled when loading a configuration. Enable individual write tools only where needed.
+
+| Section | Purpose |
+|---|---|
+| instance | Instance label |
+| tools | Boolean allowlist of tools |
+| paths.include | Relative file glob allowlist; default ** |
+| paths.exclude | Relative glob exclusions, including directory ancestors |
+| limits | Positive integer resource limits |
+| logging | Boolean requests, operations and errors switches |
+
+Glob patterns support recursive ** segments. Directory traversal and listing are not restricted by include patterns in the same way as file access; use exclusions to hide directories.
+
+Default limits: file_bytes 2097152, directory_entries 2000, search_files 5000, search_results 200, request_bytes 16777216, timeout_seconds 10 (socket timeout, not an overall operation deadline).
 
 ## Tools
 
-| Tool | Purpose |
-| --- | --- |
-| `list_files` | List immediate children of a relative directory |
-| `read_file` | Read a UTF-8 file; optionally select a 1-based inclusive line range |
-| `write_file` | Create or overwrite a UTF-8 file |
-| `edit_file` | Replace one uniquely matching literal text fragment |
-| `search_files` | Search UTF-8 files for a literal substring |
-| `create_directory` | Create a single directory |
+| Tool | Arguments | Purpose |
+|---|---|---|
+| list_files | path, offset, limit (optional) | Paginated immediate directory listing |
+| read_file | path; optional line_start, line_end | UTF-8 read, inclusive 1-based lines |
+| search_files | query; optional path, pattern | Recursive literal search |
+| write_file | path, content | Create or overwrite |
+| edit_file | path, old_text, new_text | Replace exactly one literal occurrence |
+| create_file | path, content | Create without overwriting |
+| replace_file | path, content, expected_sha256 | Conditional replacement using original UTF-8 content hash |
+| create_directory | path | Create one directory |
 
-Paths are relative to the configured workspace. Use `.` for the workspace root; `..`, protected `.git` components, symlink traversal, and hardlinked files are rejected. The maximum file size for reads/writes is **2 MiB**. Directory listings and searches have additional limits.
+Writes use temporary files and atomic publication. Conditional replacement detects conflicts but does not provide a general lock against external writers. Inspect state after UNCERTAIN_WRITE rather than blindly retrying.
 
-## Security scope
+## Control panel
 
-- Loopback HTTP only; exact `/mcp` path and restricted Host/Origin checks.
-- No shell execution, Git operations, arbitrary deletion, or process control exposed.
-- Filesystem access uses descriptor-relative operations with `O_NOFOLLOW`.
-- Text-based MCP tool API; only six explicitly defined tools.
-- Write operations print basic audit events to stderr.
+Compatible with [MCP-ControlPanel](https://github.com/Th3Hypn0tist/MCP-ControlPanel) through mcp.json (source ID FS). Install once and create independent instances with workspace, config and port parameters. For read-only backups, combine the read-only configuration with an OS read-only mount.
 
-**Current limitations:** HTTP is not authenticated; do not expose this service over a network or through a reverse proxy without an appropriate security design. Writes are **not atomic**: interruption during `write_file` can leave a partially written or empty file. This implementation has not received a comprehensive security audit. Run against disposable or backed-up workspaces until independently validated.
+## Security and protocol
 
-## Notes
+- Loopback-only HTTP JSON-RPC at /mcp, restricted Host and Origin checks.
+- Relative paths; use . for root. Protected .git components, symlink traversal and hardlinked files are rejected.
+- Descriptor-relative filesystem access with O_NOFOLLOW.
+- No shell execution, Git operations, arbitrary deletion or process control.
+- initialize, ping, tools/list and tools/call; JSON responses, no SSE.
+- No HTTP authentication. Do not expose directly over a network.
+- Run under a restricted OS account. Application restrictions are not an OS sandbox; no comprehensive independent security audit is claimed.
 
-The server is compatible with MCP-style `initialize`, `ping`, `tools/list`, and `tools/call` JSON-RPC requests. It is not a full general-purpose MCP transport implementation (for example, streaming/SSE is not implemented).
+## Tests
 
-There are no third-party dependencies.
+```bash
+python3 -m unittest discover -s tests -v
+```
 
-## Licensing
-
-FS-MCP is released under the MIT License. See [LICENSE](LICENSE).
+MIT license; see [LICENSE](LICENSE).
